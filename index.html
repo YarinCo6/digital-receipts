@@ -286,6 +286,12 @@
             transform: translateY(-2px);
             box-shadow: 0 6px 24px rgba(26,39,68,0.4);
         }
+        .drive-status {
+            margin-top: 10px;
+            font-size: 13px;
+            text-align: center;
+            color: var(--text-light);
+        }
         .btn-generate:disabled {
             opacity: 0.6;
             cursor: not-allowed;
@@ -803,6 +809,20 @@
         function padNum(n, len) {
             return String(n).padStart(len, '0');
         }
+        /* Saving to Drive goes only to the owner's own Apps Script web app (see drive-upload/README.md).
+           Its address holds a private key, so it lives in this browser only and never in the repo. */
+        const DRIVE_URL_PREFIX = 'https://script.google.com/macros/s/';
+        function isDriveUrl(u) {
+            return typeof u === 'string' && u.startsWith(DRIVE_URL_PREFIX) && /[?&]key=[^&]+/.test(u);
+        }
+        function driveFileName(num) {
+            return `קבלה_${parseInt(num, 10)}.pdf`;
+        }
+        const DRIVE_ERRORS = {
+            exists: 'כבר יש בדרייב קבלה עם המספר הזה, אז היא לא נשמרה שוב',
+            unauthorized: 'קישור השמירה לדרייב לא תקין',
+        };
+
         function todayStr() {
             const d = new Date();
             return d.toISOString().split('T')[0];
@@ -826,15 +846,39 @@
             const [showSettings, setShowSettings] = useState(false);
             const [generating, setGenerating] = useState(false);
             const [toast, setToast] = useState('');
+            const [driveUrl, setDriveUrl] = useState(() => loadStorage('rcpt_driveUrl', ''));
+            /* off | checking | ok | error, and the highest receipt number found in the Drive folder */
+            const [driveState, setDriveState] = useState({ status: 'off', last: null });
 
             const receiptRef = useRef(null);
 
             useEffect(() => { saveStorage('rcpt_biz', business); }, [business]);
             useEffect(() => { saveStorage('rcpt_customers', customers); }, [customers]);
+            useEffect(() => { saveStorage('rcpt_driveUrl', driveUrl); }, [driveUrl]);
 
-            const showToast = (msg) => {
+            /* When Drive saving is set up, start from the number after the last receipt in the folder */
+            useEffect(() => {
+                if (!isDriveUrl(driveUrl)) { setDriveState({ status: 'off', last: null }); return; }
+                let cancelled = false;
+                setDriveState({ status: 'checking', last: null });
+                fetch(driveUrl)
+                    .then(r => r.json())
+                    .then(d => {
+                        if (cancelled) return;
+                        if (d && d.ok && Number.isInteger(d.last)) {
+                            setDriveState({ status: 'ok', last: d.last });
+                            setRcptNum(String(d.last + 1));
+                        } else {
+                            setDriveState({ status: 'error', last: null });
+                        }
+                    })
+                    .catch(() => { if (!cancelled) setDriveState({ status: 'error', last: null }); });
+                return () => { cancelled = true; };
+            }, [driveUrl]);
+
+            const showToast = (msg, ms = 2500) => {
                 setToast(msg);
-                setTimeout(() => setToast(''), 2500);
+                setTimeout(() => setToast(''), ms);
             };
 
             const selectCustomer = (id) => {
@@ -946,9 +990,37 @@
                     pdf.save(`קבלה_${rcptNum}.pdf`);
 
                     const currentNum = parseInt(rcptNum, 10);
+
+                    /* Also save the same PDF to the Drive receipts folder, when that is set up */
+                    let driveError = '';
+                    if (isDriveUrl(driveUrl)) {
+                        try {
+                            const pdfBase64 = pdf.output('datauristring').split(',')[1];
+                            const res = await fetch(driveUrl, {
+                                method: 'POST',
+                                body: JSON.stringify({ name: driveFileName(rcptNum), pdfBase64 })
+                            });
+                            const data = await res.json();
+                            if (data && data.ok) {
+                                setDriveState(prev => ({ status: 'ok', last: Math.max(prev.last || 0, currentNum) }));
+                            } else {
+                                driveError = DRIVE_ERRORS[data && data.error] || 'השמירה לדרייב נכשלה';
+                            }
+                        } catch (e) {
+                            console.error(e);
+                            driveError = 'השמירה לדרייב נכשלה';
+                        }
+                    }
+
                     saveStorage('rcpt_lastNum', currentNum);
                     setRcptNum(padNum(currentNum + 1, 4));
-                    showToast('הקבלה הופקה בהצלחה!');
+                    if (driveError) {
+                        showToast(`הקבלה ירדה למחשב, אבל ${driveError}`, 6000);
+                    } else if (isDriveUrl(driveUrl)) {
+                        showToast('הקבלה הופקה ונשמרה בדרייב!');
+                    } else {
+                        showToast('הקבלה הופקה בהצלחה!');
+                    }
                 } catch (err) {
                     showToast('שגיאה ביצירת PDF');
                     console.error(err);
@@ -1013,6 +1085,16 @@
                                         <input className="form-input" value={business.taxId}
                                             onChange={e => setBusiness(p => ({...p, taxId: e.target.value}))} />
                                     </div>
+                                </div>
+                                <div className="form-group">
+                                    <label className="form-label">קישור שמירה לדרייב (לא חובה)</label>
+                                    <input className="form-input" type="password" autoComplete="off" dir="ltr"
+                                        placeholder="https://script.google.com/macros/s/.../exec?key=..."
+                                        value={driveUrl}
+                                        onChange={e => setDriveUrl(e.target.value.trim())} />
+                                    {driveUrl && !isDriveUrl(driveUrl) && (
+                                        <div className="amount-mismatch">הקישור צריך להתחיל ב-{DRIVE_URL_PREFIX} ולכלול key=</div>
+                                    )}
                                 </div>
                                 <div className="modal-actions">
                                     <button className="btn btn-primary" onClick={() => setShowSettings(false)}>שמור וסגור</button>
@@ -1174,6 +1256,13 @@
                                     <>📥 הפק קבלה (PDF)</>
                                 )}
                             </button>
+                            {driveState.status !== 'off' && (
+                                <div className="drive-status">
+                                    {driveState.status === 'checking' && '💾 בודק את תיקיית הקבלות בדרייב...'}
+                                    {driveState.status === 'ok' && `💾 כל קבלה תישמר גם בדרייב. האחרונה בתיקייה: ${driveState.last}`}
+                                    {driveState.status === 'error' && '⚠ אין חיבור לדרייב. הקבלה תרד רק למחשב'}
+                                </div>
+                            )}
                         </div>
 
                         {/* ===== PREVIEW ===== */}
